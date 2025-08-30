@@ -1,0 +1,236 @@
+import os
+import fitz  # PyMuPDF
+import streamlit as st
+from sentence_transformers import SentenceTransformer
+import faiss
+import numpy as np
+import requests
+import json
+import re
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+class StudyMate:
+    def _init_(self):
+        self.model = SentenceTransformer('all-MiniLM-L6-v2')
+        self.index = None
+        self.text_chunks = []
+        self.documents = []
+        
+    def extract_text_from_pdf(self, pdf_file):
+        """Extract text from PDF using PyMuPDF"""
+        try:
+            doc = fitz.open(stream=pdf_file.read(), filetype="pdf")
+            text = ""
+            for page in doc:
+                text += page.get_text()
+            return text
+        except Exception as e:
+            st.error(f"Error extracting text from PDF: {e}")
+            return None
+    
+    def chunk_text(self, text, chunk_size=500, overlap=50):
+        """Split text into overlapping chunks"""
+        words = text.split()
+        chunks = []
+        
+        for i in range(0, len(words), chunk_size - overlap):
+            chunk = " ".join(words[i:i + chunk_size])
+            chunks.append(chunk)
+            
+        return chunks
+    
+    def process_documents(self, pdf_files):
+        """Process all uploaded PDF documents"""
+        self.documents = []
+        self.text_chunks = []
+        
+        for pdf_file in pdf_files:
+            text = self.extract_text_from_pdf(pdf_file)
+            if text:
+                chunks = self.chunk_text(text)
+                self.documents.append({
+                    'name': pdf_file.name,
+                    'chunks': chunks,
+                    'chunk_count': len(chunks)
+                })
+                self.text_chunks.extend(chunks)
+        
+        if self.text_chunks:
+            # Create embeddings
+            embeddings = self.model.encode(self.text_chunks)
+            
+            # Create FAISS index
+            dimension = embeddings.shape[1]
+            self.index = faiss.IndexFlatL2(dimension)
+            self.index.add(np.array(embeddings).astype("float32"))
+            
+            return True
+        return False
+    
+    def search_documents(self, query, top_k=5):
+        """Search for relevant text chunks"""
+        if not self.index or not self.text_chunks:
+            return []
+        
+        # Encode query
+        query_embedding = self.model.encode([query])
+        
+        # Search in FAISS index
+        distances, indices = self.index.search(np.array(query_embedding).astype('float32'), top_k)
+        
+        # Return relevant chunks
+        results = []
+        for idx in indices[0]:
+            if idx < len(self.text_chunks):
+                results.append(self.text_chunks[idx])
+        
+        return results
+    
+    def generate_answer(self, query, context_chunks):
+        """Generate answer using IBM Watsonx API"""
+        # Prepare the context
+        context = "\n\n".join(context_chunks)
+        
+        # Prepare the prompt
+        prompt = f"""
+        You are StudyMate, an AI academic assistant. Use the following context from the student's study materials to answer their question.
+
+        Context:
+        {context}
+
+        Question: {query}
+
+        Answer the question based only on the provided context. If the answer cannot be found in the context, say "I couldn't find the answer in your documents." 
+        Provide a clear, concise answer and mention which document the information came from when possible.
+        Answer:
+        """
+        
+        # IBM Watsonx API details
+        api_key = os.getenv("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")
+        project_id = os.getenv("WATSONX_PROJECT_ID")
+        url = "https://us-south.ml.cloud.ibm.com/ml/v1/text/generation?version=2023-05-29"
+        
+        if not api_key or not project_id:
+            return "IBM Watsonx API credentials not configured. Please check your environment variables."
+        
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}"  # ⚠ If api_key is not IAM token, you must first fetch IAM token
+        }
+        
+        payload = {
+            "input": prompt,
+            "parameters": {
+                "decoding_method": "greedy",
+                "max_new_tokens": 500,
+                "min_new_tokens": 1,
+                "repetition_penalty": 1.1
+            },
+            "project_id": project_id,
+            "model_id": "mistralai/mixtral-8x7b-instruct-v01"
+        }
+        
+        try:
+            response = requests.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+            
+            result = response.json()
+            return result['results'][0]['generated_text']
+        except Exception as e:
+            return f"Error generating answer: {str(e)}"
+
+def main():
+    st.set_page_config(
+        page_title="StudyMate - AI-Powered PDF Q&A System",
+        page_icon="📚",
+        layout="wide"
+    )
+    
+    st.title("📚 StudyMate: AI-Powered PDF-Based Q&A System")
+    st.markdown("Upload your study materials (PDFs) and ask questions about them!")
+    
+    # Initialize session state
+    if 'studymate' not in st.session_state:
+        st.session_state.studymate = StudyMate()
+    if 'processed' not in st.session_state:
+        st.session_state.processed = False
+    
+    # Sidebar for document upload
+    with st.sidebar:
+        st.header("📁 Upload Documents")
+        uploaded_files = st.file_uploader(
+            "Choose PDF files", 
+            type="pdf", 
+            accept_multiple_files=True
+        )
+        
+        if uploaded_files and st.button("Process Documents"):
+            with st.spinner("Processing documents..."):
+                success = st.session_state.studymate.process_documents(uploaded_files)
+                if success:
+                    st.session_state.processed = True
+                    st.success(f"Processed {len(uploaded_files)} documents with {len(st.session_state.studymate.text_chunks)} text chunks!")
+                else:
+                    st.error("Failed to process documents.")
+        
+        if st.session_state.processed:
+            st.info(f"✅ {len(st.session_state.studymate.documents)} documents loaded")
+            for doc in st.session_state.studymate.documents:
+                st.write(f"- {doc['name']} ({doc['chunk_count']} chunks)")
+    
+    # Main content area
+    if not st.session_state.processed:
+        st.info("👈 Upload and process PDF documents to get started!")
+        st.markdown("""
+        ### How to use StudyMate:
+        1. Upload one or more PDF documents using the sidebar
+        2. Click 'Process Documents' to extract and index the content
+        3. Ask questions about your documents in the chat interface
+        
+        ### Supported documents:
+        - Textbooks
+        - Lecture notes
+        - Research papers
+        - Any other academic PDFs
+        """)
+    else:
+        st.subheader("💬 Ask questions about your documents")
+        
+        # Initialize chat history
+        if "messages" not in st.session_state:
+            st.session_state.messages = []
+        
+        # Display chat messages from history
+        for message in st.session_state.messages:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+        
+        # React to user input
+        if prompt := st.chat_input("What would you like to know?"):
+            # Display user message in chat message container
+            st.chat_message("user").markdown(prompt)
+            # Add user message to chat history
+            st.session_state.messages.append({"role": "user", "content": prompt})
+            
+            with st.spinner("Searching for answers..."):
+                # Search for relevant content
+                relevant_chunks = st.session_state.studymate.search_documents(prompt)
+                
+                if relevant_chunks:
+                    # Generate answer
+                    answer = st.session_state.studymate.generate_answer(prompt, relevant_chunks)
+                else:
+                    answer = "I couldn't find relevant information in your documents to answer this question."
+            
+            # Display assistant response in chat message container
+            with st.chat_message("assistant"):
+                st.markdown(answer)
+            # Add assistant response to chat history
+            st.session_state.messages.append({"role": "assistant", "content": answer})
+
+if __name__== "_main_":
+    main()
